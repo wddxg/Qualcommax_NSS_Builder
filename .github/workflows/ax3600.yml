@@ -2,28 +2,29 @@ name: AX3600 单设备构建（自有 Actions 额度）
 
 on:
   workflow_dispatch:
-    inputs:
-      flavour:
-        description: 选择固件分支
-        type: choice
-        default: ppe-nss
-        options:
-          - ppe-nss
-          - ppe-wifi-offload
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ax3600-build
   cancel-in-progress: false
 
+env:
+  SITE: https://wddxg.github.io/Qualcommax_NSS_Builder
+
 jobs:
   build:
-    name: AX3600 / ${{ inputs.flavour }}
+    name: AX3600 / ppe-nss
     runs-on: ubuntu-26.04
     timeout-minutes: 360
     steps:
+      - name: Compute release tag
+        id: tag
+        run: |
+          set -euo pipefail
+          echo "tag=ppe-nss-$(date -u +%Y%m%dT%H%M%SZ)-${{ github.run_id }}" >>"$GITHUB_OUTPUT"
+
       - name: Install build dependencies
         run: |
           set -euo pipefail
@@ -40,7 +41,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: JuliusBairaktaris/openwrt-ppe-nss
-          ref: ${{ inputs.flavour }}
+          ref: ppe-nss
           path: openwrt
           fetch-depth: 0
 
@@ -48,24 +49,44 @@ jobs:
         env:
           OPENWRT_DIR: ${{ github.workspace }}/openwrt
           BUILDER_REPO: ${{ github.workspace }}/builder
-          VARIANT: ${{ inputs.flavour }}
+          VARIANT: ppe-nss
           DEVICE: xiaomi_ax3600
           FEEDS: |
             src-git nss https://github.com/JuliusBairaktaris/nss-packages.git;ppe-nss
+            src-git nikki https://github.com/nikkinikki-org/OpenWrt-nikki.git;main
             src-git luci https://github.com/JuliusBairaktaris/luci.git;luci-app-ppe-qos
+        run: bash builder/scripts/prepare-build.sh
+
+      - name: Inject ppe-release and kmod feed override
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
-          if [ "${{ inputs.flavour }}" != "ppe-nss" ]; then
-            export FEEDS="src-git luci https://github.com/JuliusBairaktaris/luci.git;luci-app-ppe-qos"
-          fi
-          bash builder/scripts/prepare-build.sh
+          feed="${SITE}/${TAG}/xiaomi_ax3600/packages.adb"
+          mkdir -p openwrt/files/etc/uci-defaults
+          printf "TAG='%s'\nGROUP='xiaomi_ax3600'\nSITE='%s'\nREPO='%s'\nINDEX='releases-ppe-nss.json'\n" \
+            "$TAG" "$SITE" "${{ github.repository }}" >openwrt/files/etc/ppe-release
+          printf "sed -i 's|^.*/targets/.*/packages/packages\\\\.adb\$|%s|' /etc/apk/repositories.d/distfeeds.list\n" \
+            "$feed" >openwrt/files/etc/uci-defaults/997-kmod-feed
+          chmod +x openwrt/files/etc/uci-defaults/997-kmod-feed
+          cat openwrt/files/etc/ppe-release
+          cat openwrt/files/etc/uci-defaults/997-kmod-feed
+
+      - name: Set APK signing key
+        working-directory: openwrt
+        env:
+          APK_SIGN_KEY: ${{ secrets.APK_SIGN_KEY }}
+        run: |
+          set -euo pipefail
+          (umask 077; printf '%s\n' "$APK_SIGN_KEY" >private-key.pem)
+          openssl ec -in private-key.pem -pubout 2>/dev/null | cmp -s - ../builder/site/public-key.pem
 
       - name: Restore source downloads
         uses: actions/cache/restore@v6
         with:
           path: openwrt/dl
           key: dl-${{ github.run_id }}
-          restore-keys: dl-${{ inputs.flavour }}-
+          restore-keys: dl-ppe-nss-
 
       - name: Download sources
         id: download
@@ -86,7 +107,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: openwrt/dl
-          key: dl-${{ inputs.flavour }}-${{ github.run_id }}
+          key: dl-ppe-nss-${{ github.run_id }}
 
       - name: Compute ccache key
         id: ccache
@@ -94,8 +115,8 @@ jobs:
           set -euo pipefail
           tree=$(git -C openwrt rev-parse HEAD:toolchain)
           sum=$({ echo "$tree"; grep -E '^CONFIG_(BINUTILS|GCC|LIBC|MUSL|GLIBC)_' openwrt/.config; gcc --version; as --version; } | sha256sum | cut -c1-16)
-          echo "key=ccache-${{ inputs.flavour }}-$sum-${{ github.run_id }}" >>"$GITHUB_OUTPUT"
-          echo "restore=ccache-${{ inputs.flavour }}-$sum-" >>"$GITHUB_OUTPUT"
+          echo "key=ccache-ppe-nss-$sum-${{ github.run_id }}" >>"$GITHUB_OUTPUT"
+          echo "restore=ccache-ppe-nss-$sum-" >>"$GITHUB_OUTPUT"
 
       - name: Restore ccache
         uses: actions/cache@v6
@@ -114,10 +135,68 @@ jobs:
           make -j"$(nproc)" IGNORE_ERRORS=m || make -j1 V=s IGNORE_ERRORS=m
           staging_dir/host/bin/ccache -s
 
-      - name: Upload image
+      - name: Publish release and kmod feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          out=$(dirname "$(find openwrt/bin/targets -name sha256sums)")
+          img=$(find "$out" -maxdepth 1 -type f -name 'openwrt-*-xiaomi_ax3600-*-squashfs-sysupgrade.bin')
+          imgname=$(basename "$img")
+          sha=$(sha256sum "$img" | cut -d' ' -f1)
+          size=$(stat -c%s "$img")
+          man=$(find "$out" -maxdepth 1 -name '*xiaomi_ax3600*.manifest' | head -n1)
+          [ -n "$man" ] || man=/dev/null
+
+          gh release create "$TAG" --title "$TAG" \
+            --notes "AX3600 ppe-nss custom build, NSS Wi-Fi offload + BBR + zh-cn" "$img"
+
+          work=$(mktemp -d)
+          repo_url="https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          if git ls-remote --exit-code --heads "$repo_url" gh-pages >/dev/null; then
+            git clone -q --depth 1 --branch gh-pages "$repo_url" "$work/site"
+          else
+            git init -q -b gh-pages "$work/site"
+            git -C "$work/site" remote add origin "$repo_url"
+          fi
+
+          mkdir -p "$work/site/$TAG/xiaomi_ax3600"
+          cp -a "$out/packages/." "$work/site/$TAG/xiaomi_ax3600/"
+          python3 - "$work/site" "$TAG" "$imgname" "$sha" "$size" "$man" <<'PY'
+          import json, os, sys, time
+          root, tag, image, sha, size, manifest = sys.argv[1:7]
+          pkgs = []
+          if os.path.isfile(manifest):
+              pkgs = sorted({l.split(' - ')[0] for l in open(manifest) if ' - ' in l})
+          boards = [{"board": "xiaomi,ax3600", "group": "xiaomi_ax3600",
+                     "image": image, "sha256": sha, "size": int(size), "packages": pkgs}]
+          with open(os.path.join(root, tag, "boards.json"), "w") as f:
+              json.dump(boards, f, separators=(",", ":"))
+          ip = os.path.join(root, "releases-ppe-nss.json")
+          idx = json.load(open(ip)) if os.path.isfile(ip) else {"latest": "", "releases": []}
+          rels = [r for r in idx.get("releases", []) if r.get("tag") != tag]
+          rels.append({"tag": tag, "time": int(time.time())})
+          rels.sort(key=lambda r: r["tag"], reverse=True)
+          with open(ip, "w") as f:
+              json.dump({"latest": rels[0]["tag"], "releases": rels[:5]}, f, indent=1)
+          print("published", tag, "packages:", len(pkgs))
+          PY
+          touch "$work/site/.nojekyll"
+          git -C "$work/site" checkout -q --orphan pages-new
+          git -C "$work/site" add -A
+          git -C "$work/site" -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "Publish $TAG kmod feed and index"
+          git -C "$work/site" push -q --force origin pages-new:gh-pages
+          echo "IMAGE=$imgname" >>"$GITHUB_STEP_SUMMARY"
+          echo "SHA256=$sha" >>"$GITHUB_STEP_SUMMARY"
+          echo "FEED=${SITE}/${TAG}/xiaomi_ax3600/packages.adb" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload image artifact
         uses: actions/upload-artifact@v7
         with:
-          name: ax3600-${{ inputs.flavour }}
+          name: ax3600-ppe-nss
           path: |
             openwrt/bin/targets/qualcommax/ipq807x/openwrt-*-xiaomi_ax3600-*-squashfs-sysupgrade.bin
             openwrt/bin/targets/qualcommax/ipq807x/sha256sums
