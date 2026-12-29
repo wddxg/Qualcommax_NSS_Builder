@@ -1,0 +1,126 @@
+name: AX3600 单设备构建（自有 Actions 额度）
+
+on:
+  workflow_dispatch:
+    inputs:
+      flavour:
+        description: 选择固件分支
+        type: choice
+        default: ppe-nss
+        options:
+          - ppe-nss
+          - ppe-wifi-offload
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ax3600-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: AX3600 / ${{ inputs.flavour }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 update || true
+          sudo apt-get -o Acquire::Retries=5 install -y \
+            bzip2 g++ gawk gcc git glibc-source libncurses-dev make rsync
+
+      - name: Checkout builder fork
+        uses: actions/checkout@v7
+        with:
+          path: builder
+
+      - name: Checkout OpenWrt NSS source
+        uses: actions/checkout@v7
+        with:
+          repository: JuliusBairaktaris/openwrt-ppe-nss
+          ref: ${{ inputs.flavour }}
+          path: openwrt
+          fetch-depth: 0
+
+      - name: Prepare build environment
+        env:
+          OPENWRT_DIR: ${{ github.workspace }}/openwrt
+          BUILDER_REPO: ${{ github.workspace }}/builder
+          VARIANT: ${{ inputs.flavour }}
+          DEVICE: xiaomi_ax3600
+          FEEDS: |
+            src-git nss https://github.com/JuliusBairaktaris/nss-packages.git;ppe-nss
+            src-git luci https://github.com/JuliusBairaktaris/luci.git;luci-app-ppe-qos
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.flavour }}" != "ppe-nss" ]; then
+            export FEEDS="src-git luci https://github.com/JuliusBairaktaris/luci.git;luci-app-ppe-qos"
+          fi
+          bash builder/scripts/prepare-build.sh
+
+      - name: Restore source downloads
+        uses: actions/cache/restore@v6
+        with:
+          path: openwrt/dl
+          key: dl-${{ github.run_id }}
+          restore-keys: dl-${{ inputs.flavour }}-
+
+      - name: Download sources
+        id: download
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          mkdir -p dl
+          before=$(find dl -maxdepth 1 -type f | wc -l)
+          for attempt in 1 2 3; do
+            make download -j"$(nproc)" V=s && break
+            echo "download attempt $attempt failed, retry..."
+            sleep 5
+          done
+          echo "grew=$(($(find dl -maxdepth 1 -type f | wc -l) > before))" >>"$GITHUB_OUTPUT"
+
+      - name: Save source downloads
+        if: steps.download.outputs.grew == '1'
+        uses: actions/cache/save@v6
+        with:
+          path: openwrt/dl
+          key: dl-${{ inputs.flavour }}-${{ github.run_id }}
+
+      - name: Compute ccache key
+        id: ccache
+        run: |
+          set -euo pipefail
+          tree=$(git -C openwrt rev-parse HEAD:toolchain)
+          sum=$({ echo "$tree"; grep -E '^CONFIG_(BINUTILS|GCC|LIBC|MUSL|GLIBC)_' openwrt/.config; gcc --version; as --version; } | sha256sum | cut -c1-16)
+          echo "key=ccache-${{ inputs.flavour }}-$sum-${{ github.run_id }}" >>"$GITHUB_OUTPUT"
+          echo "restore=ccache-${{ inputs.flavour }}-$sum-" >>"$GITHUB_OUTPUT"
+
+      - name: Restore ccache
+        uses: actions/cache@v6
+        with:
+          path: openwrt/.ccache
+          key: ${{ steps.ccache.outputs.key }}
+          restore-keys: ${{ steps.ccache.outputs.restore }}
+
+      - name: Build AX3600 sysupgrade image
+        working-directory: openwrt
+        env:
+          CCACHE_COMPILERCHECK: content
+          CCACHE_MAXSIZE: 4G
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" IGNORE_ERRORS=m || make -j1 V=s IGNORE_ERRORS=m
+          staging_dir/host/bin/ccache -s
+
+      - name: Upload image
+        uses: actions/upload-artifact@v7
+        with:
+          name: ax3600-${{ inputs.flavour }}
+          path: |
+            openwrt/bin/targets/qualcommax/ipq807x/openwrt-*-xiaomi_ax3600-*-squashfs-sysupgrade.bin
+            openwrt/bin/targets/qualcommax/ipq807x/sha256sums
+            openwrt/bin/targets/qualcommax/ipq807x/config.buildinfo
+          retention-days: 14
+          if-no-files-found: error
