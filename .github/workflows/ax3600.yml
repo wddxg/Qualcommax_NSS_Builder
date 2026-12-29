@@ -189,9 +189,11 @@ jobs:
             -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit -q -m "Publish $TAG kmod feed and index"
           git -C "$work/site" push -q --force origin pages-new:gh-pages
-          echo "IMAGE=$imgname" >>"$GITHUB_STEP_SUMMARY"
-          echo "SHA256=$sha" >>"$GITHUB_STEP_SUMMARY"
-          echo "FEED=${SITE}/${TAG}/xiaomi_ax3600/packages.adb" >>"$GITHUB_STEP_SUMMARY"
+          {
+            echo "IMAGE=$imgname"
+            echo "SHA256=$sha"
+            echo "FEED=${SITE}/${TAG}/xiaomi_ax3600/packages.adb"
+          } >>"$GITHUB_STEP_SUMMARY"
 
       - name: Upload image artifact
         uses: actions/upload-artifact@v7
